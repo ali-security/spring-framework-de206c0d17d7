@@ -17,6 +17,7 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -27,6 +28,8 @@ import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
@@ -34,6 +37,7 @@ import org.springframework.core.io.Resource;
 import org.springframework.web.servlet.handler.PathPatternsTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * @author Arjen Poutsma
@@ -187,6 +191,72 @@ class PathResourceLookupFunctionTests {
 		// U+0157 must not be truncated to 'W'
 		function.apply(initRequest("GET", "/resources/ŗEB-INF/web.xm%6C"));
 		assertThat(location.getSavedRelativePath()).isEqualTo("ŗEB-INF/web.xml");
+	}
+
+	@Test  // gh-33689
+	void encodedPathWithinLocation() throws Exception {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", fileSystemLocation());
+		ServerRequest request = initRequest("GET", "/resources/response.txt");
+
+		Optional<Resource> result = function.apply(request);
+		assertThat(result).isPresent();
+
+		File expected = new ClassPathResource("child/response.txt", getClass()).getFile();
+		assertThat(result.get().getFile().getCanonicalFile()).isEqualTo(expected.getCanonicalFile());
+	}
+
+	@ParameterizedTest  // gh-33689
+	@ValueSource(strings = {
+			"..%2Fresponse.txt",
+			"%2E%2E%2Fresponse.txt",
+			"test%2F..%2F..%2Fresponse.txt",
+			"..%252Fresponse.txt",
+			"%252E%252E%252Fresponse.txt",
+			"%2E%2E%252Fresponse.txt",
+			"%2F%2F%2E%2E%2F%2F%2E%2E%2Ffunction%2Fresponse.txt"
+	})
+	void encodedTraversalPathIsRejected(String requestPath) throws Exception {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", fileSystemLocation());
+		ServerRequest request = initRequest("GET", "/resources/" + requestPath);
+
+		assertThat(function.apply(request)).isEmpty();
+	}
+
+	@Test  // CVE-2024-38819
+	void encodedTraversalThroughSymbolicLinkIsRejected(@TempDir Path tempDir) throws Exception {
+		Path outside = Files.createDirectory(tempDir.resolve("outside"));
+		Files.write(outside.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path location = Files.createDirectory(tempDir.resolve("static"));
+		Files.write(location.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		try {
+			Files.createSymbolicLink(location.resolve("link"), Files.createDirectory(outside.resolve("target")));
+		}
+		catch (UnsupportedOperationException | IOException ex) {
+			assumeTrue(false, "Symbolic links not supported");
+		}
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(location.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(initRequest("GET", "/resources/response.txt"))).isPresent();
+
+		// "link/../secret.txt" must not be resolved by the file system through the
+		// symbolic link to a file outside the location
+		for (String path : Arrays.asList(
+				"link/%2e%2e/secret.txt",
+				"link/%2E%2E/secret.txt",
+				"link/..%2Fsecret.txt",
+				"link/%2e%2e%2fsecret.txt")) {
+
+			Optional<Resource> result = function.apply(initRequest("GET", "/resources/" + path));
+			assertThat(result).as(path).isNotPresent();
+		}
+	}
+
+	private static Resource fileSystemLocation() throws Exception {
+		File dir = new ClassPathResource("org/springframework/web/servlet/function/child/").getFile();
+		return new FileSystemResource(dir.getPath() + "/");
 	}
 
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
